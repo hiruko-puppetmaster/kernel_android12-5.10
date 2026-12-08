@@ -2,13 +2,24 @@ name: KMI config matrix
 
 on:
   workflow_dispatch:
+    inputs:
+      skip_matrix:
+        description: Compare artifacts from an existing run without rebuilding
+        type: boolean
+        default: false
+      existing_run_id:
+        description: Existing workflow run ID to download when skip_matrix is true
+        required: false
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   matrix:
     name: KMI ${{ matrix.variant }}
+    if: ${{ !inputs.skip_matrix }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
@@ -393,22 +404,36 @@ jobs:
               )
           PY
 
+      - name: Stage variant artifacts
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/artifact"
+          mkdir -p "$RUNNER_TEMP/artifact"
+          if [ -f out/vmlinux.symvers ]; then
+            cp out/vmlinux.symvers "$RUNNER_TEMP/artifact/vmlinux.symvers"
+          fi
+          if [ -f "$RUNNER_TEMP/resolved.config" ]; then
+            cp "$RUNNER_TEMP/resolved.config" "$RUNNER_TEMP/artifact/resolved.config"
+          fi
+          if [ -f "$RUNNER_TEMP/summary.txt" ]; then
+            cp "$RUNNER_TEMP/summary.txt" "$RUNNER_TEMP/artifact/summary.txt"
+          fi
+          find "$RUNNER_TEMP/artifact" -type f -printf '%p %s bytes\n' | sort
+
       - name: Upload variant artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: kmi-${{ matrix.variant }}
-          path: |
-            out/vmlinux.symvers
-            ${{ runner.temp }}/resolved.config
-            ${{ runner.temp }}/summary.txt
+          path: ${{ runner.temp }}/artifact/*
           if-no-files-found: warn
           retention-days: 14
 
   compare:
     name: Compare KMI variants
     needs: matrix
-    if: always()
+    if: always() && (!inputs.skip_matrix || inputs.existing_run_id != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
@@ -424,13 +449,15 @@ jobs:
           pattern: kmi-*
           path: artifacts
           merge-multiple: false
+          run-id: ${{ inputs.existing_run_id || github.run_id }}
+          github-token: ${{ github.token }}
 
       - name: List downloaded artifacts
         if: always()
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          find artifacts -maxdepth 2 -type f -printf '%p %s bytes\n' | sort
+          find artifacts -maxdepth 5 -type f -printf '%p %s bytes\n' | sort
 
       - name: Compare variants
         run: |
@@ -449,7 +476,12 @@ jobs:
           }
 
           def artifact_file(variant, name):
-              return Path("artifacts") / f"kmi-{variant}" / name
+              root = Path("artifacts") / f"kmi-{variant}"
+              direct = root / name
+              if direct.exists():
+                  return direct
+              matches = sorted(root.rglob(name))
+              return matches[0] if matches else direct
 
           def load_config(path):
               config = {}
