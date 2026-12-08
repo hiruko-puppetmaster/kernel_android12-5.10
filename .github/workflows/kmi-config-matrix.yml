@@ -1,0 +1,619 @@
+name: KMI config matrix
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    name: KMI ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - gki
+          - gki_fragment
+          - gki_no_integration
+
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@v4
+
+      - name: Reclaim runner disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/local/.ghcup
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex git libssl-dev \
+            libelf-dev patch python3 python3-lxml python3-rich unzip zip zstd
+          python3 -c 'import lxml, rich; print("python KMI dependencies OK")'
+
+      - name: Install AOSP clang r416183b
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/clang"
+          curl -fsSL \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/clang"
+          echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/clang/bin/clang" --version
+
+      - name: Integrate KernelSU-Next next-susfs
+        if: matrix.variant != 'gki_no_integration'
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/KernelSU-Next"
+          git clone --depth=1 --branch next-susfs \
+            https://github.com/pershoot/KernelSU-Next.git \
+            "$RUNNER_TEMP/KernelSU-Next"
+          git -C "$RUNNER_TEMP/KernelSU-Next" fetch --depth=1 origin \
+            bfc9d1805b653b44151bebfea79592a8da4c3017
+          git -C "$RUNNER_TEMP/KernelSU-Next" checkout --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/KernelSU-Next" log -1 --oneline
+
+          ln -sfn "$RUNNER_TEMP/KernelSU-Next/kernel" drivers/kernelsu
+          grep -q 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile || \
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || \
+            sed -i '/^endmenu$/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          grep -n 'kernelsu' drivers/Makefile drivers/Kconfig | tail -5
+
+      - name: Integrate SuSFS for gki-android12-5.10
+        if: matrix.variant != 'gki_no_integration'
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/susfs4ksu"
+          git clone --no-checkout \
+            https://gitlab.com/simonpunk/susfs4ksu.git \
+            "$RUNNER_TEMP/susfs4ksu"
+          git -C "$RUNNER_TEMP/susfs4ksu" checkout --detach \
+            2c0f974474e0c8fbcc85cd9a496d3152f42676ba
+          git -C "$RUNNER_TEMP/susfs4ksu" log -1 --oneline
+
+          cp "$RUNNER_TEMP/susfs4ksu/kernel_patches/fs/"* fs/
+          cp "$RUNNER_TEMP/susfs4ksu/kernel_patches/include/linux/"* include/linux/
+          test -s include/linux/susfs_def.h
+          test -s include/linux/susfs.h
+          test -s fs/susfs.c
+
+          patch -p1 --fuzz=3 --forward \
+            < "$RUNNER_TEMP/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch"
+
+      - name: Integrate NTSYNC and make it world-writable
+        if: matrix.variant != 'gki_no_integration'
+        run: |
+          set -euo pipefail
+          curl -fsSL \
+            "https://raw.githubusercontent.com/WildKernels/kernel_patches/4540f58d80cf187ea56300f6f4a6b3def4ca4412/common/ntsync/ntsync_base.patch" \
+            -o "$RUNNER_TEMP/ntsync_base.patch"
+          patch -p1 --forward < "$RUNNER_TEMP/ntsync_base.patch"
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          ntsync = Path("drivers/misc/ntsync.c")
+          text = ntsync.read_text()
+          if ".mode" not in text:
+              marker = "\t.name\t\t= NTSYNC_NAME,\n\t.fops\t\t= &ntsync_fops,\n"
+              replacement = (
+                  "\t.name\t\t= NTSYNC_NAME,\n"
+                  "\t.fops\t\t= &ntsync_fops,\n"
+                  "\t.mode\t\t= 0666,\n"
+              )
+              if marker not in text:
+                  raise SystemExit("ntsync miscdevice block not found")
+              text = text.replace(marker, replacement, 1)
+
+          shim = (
+              "/*\n"
+              " * 5.10 compatibility: ntsync uses the newer generic lockdep\n"
+              " * assertion API, which this kernel does not provide.\n"
+              " */\n"
+              "#ifndef lockdep_assert\n"
+              "# ifdef CONFIG_LOCKDEP\n"
+              "#  define lockdep_assert(cond) WARN_ON_ONCE(debug_locks && !(cond))\n"
+              "# else\n"
+              "#  define lockdep_assert(cond) do { (void)(cond); } while (0)\n"
+              "# endif\n"
+              "#endif\n"
+              "#ifndef lockdep_is_held\n"
+              "# define lockdep_is_held(lock) (1)\n"
+              "#endif\n"
+              "#ifndef LOCK_STATE_NOT_HELD\n"
+              "# define LOCK_STATE_NOT_HELD 0\n"
+              "#endif\n"
+              "\n"
+          )
+          if "5.10 compatibility: ntsync uses" not in text:
+              marker = '#define NTSYNC_NAME\t"ntsync"\n'
+              if marker not in text:
+                  raise SystemExit("ntsync NTSYNC_NAME marker not found")
+              text = text.replace(marker, shim + marker, 1)
+
+          ntsync.write_text(text)
+
+          kconfig = Path("drivers/misc/Kconfig")
+          text = kconfig.read_text()
+          if "config NTSYNC" not in text:
+              block = (
+                  "config NTSYNC\n"
+                  "\ttristate \"NT synchronization primitives\"\n"
+                  "\thelp\n"
+                  "\t  This driver provides a Linux API for NT synchronization\n"
+                  "\t  primitives (semaphores, mutexes and events) used by\n"
+                  "\t  Wine/Proton and similar compatibility layers.\n"
+                  "\n"
+              )
+              index = text.rfind("endmenu")
+              if index < 0:
+                  raise SystemExit("drivers/misc/Kconfig endmenu not found")
+              kconfig.write_text(text[:index] + block + text[index:])
+
+          makefile = Path("drivers/misc/Makefile")
+          text = makefile.read_text()
+          if "ntsync.o" not in text:
+              makefile.write_text(text + "\nobj-$(CONFIG_NTSYNC) += ntsync.o\n")
+          PY
+
+          grep -qE '\.mode[[:space:]]*=[[:space:]]*0666' drivers/misc/ntsync.c
+          grep -n -A4 'config NTSYNC' drivers/misc/Kconfig
+          grep -n 'ntsync' drivers/misc/Makefile
+
+      - name: Verify patch cleanliness and kABI slots
+        if: matrix.variant != 'gki_no_integration'
+        run: |
+          set -euo pipefail
+          rejected=$(find . -name '*.rej' -print)
+          if [ -n "$rejected" ]; then
+            echo "ERROR: rejected patch hunks found:"
+            echo "$rejected"
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          expected = {
+              "include/linux/sched.h": (
+                  "task_struct",
+                  (
+                      "ANDROID_KABI_USE(6, struct sysv_sem sysvsem);",
+                      "_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(7); "
+                      "ANDROID_KABI_RESERVE(8), struct sysv_shm sysvshm);",
+                  ),
+              ),
+              "include/linux/sched/user.h": (
+                  "user_struct",
+                  (
+                      "ANDROID_KABI_USE(1, unsigned long mq_bytes);",
+                      "ANDROID_KABI_RESERVE(2);",
+                  ),
+              ),
+          }
+
+          def struct_body(text, name):
+              match = re.search(rf"\bstruct\s+{name}\s*\{{", text)
+              if not match:
+                  raise SystemExit(f"{name}: definition not found")
+              start = match.end() - 1
+              depth = 0
+              state = None
+              i = start
+              while i < len(text):
+                  ch = text[i]
+                  nxt = text[i + 1] if i + 1 < len(text) else ""
+                  if state == "line":
+                      if ch == "\n":
+                          state = None
+                  elif state == "block":
+                      if ch == "*" and nxt == "/":
+                          state = None
+                          i += 1
+                  elif state in ("string", "char"):
+                      quote = '"' if state == "string" else "'"
+                      if ch == "\\":
+                          i += 1
+                      elif ch == quote:
+                          state = None
+                  elif ch == "/" and nxt == "/":
+                      state = "line"
+                      i += 1
+                  elif ch == "/" and nxt == "*":
+                      state = "block"
+                      i += 1
+                  elif ch == '"':
+                      state = "string"
+                  elif ch == "'":
+                      state = "char"
+                  elif ch == "{":
+                      depth += 1
+                  elif ch == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return text[start + 1:i]
+                  i += 1
+              raise SystemExit(f"{name}: unterminated definition")
+
+          for path, (name, markers) in expected.items():
+              body = struct_body(Path(path).read_text(), name)
+              missing = [marker for marker in markers if marker not in body]
+              if missing:
+                  raise SystemExit(f"{name}: missing kABI markers {missing}")
+              slots = [int(slot) for slot in re.findall(r"ANDROID_KABI_USE\((\d+),", body)]
+              duplicates = sorted({slot for slot in slots if slots.count(slot) > 1})
+              if duplicates:
+                  raise SystemExit(f"{name}: duplicate ANDROID_KABI_USE slots {duplicates}")
+          print("patch cleanliness and kABI slot checks passed")
+          PY
+
+      - name: Commit ephemeral integration
+        if: matrix.variant != 'gki_no_integration'
+        run: |
+          set -euo pipefail
+          git config user.name "Satetsu Shigure CI"
+          git config user.email "ci@satetsu-shigure.invalid"
+          git add -A
+          git commit -m "ci: apply KSUN, SuSFS, and ntsync"
+          git status --porcelain
+          git log -1 --stat
+
+      - name: Configure kernel
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          rm -rf out
+          mkdir -p out
+
+          case "$VARIANT" in
+            gki|gki_no_integration)
+              cp arch/arm64/configs/gki_defconfig out/.config
+              ;;
+            gki_fragment)
+              cat arch/arm64/configs/gki_defconfig \
+                  arch/arm64/configs/satetsu_shigure.fragment > out/.config
+              ;;
+            *)
+              echo "ERROR: unknown variant: $VARIANT"
+              exit 1
+              ;;
+          esac
+
+          scripts/config --file out/.config -d DEBUG_INFO
+          scripts/config --file out/.config -d DEBUG_INFO_DWARF4
+
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+          if grep -q '^CONFIG_DEBUG_INFO=y$' out/.config; then
+            echo "ERROR: CONFIG_DEBUG_INFO must stay disabled in CI"
+            exit 1
+          fi
+          grep -q '^CONFIG_MODVERSIONS=y$' out/.config || {
+            echo "ERROR: CONFIG_MODVERSIONS must remain enabled"
+            exit 1
+          }
+
+          grep -E '^CONFIG_(MODVERSIONS|LOCALVERSION|KSU|KSU_SUSFS|NTSYNC|DEBUG_INFO|DEBUG_INFO_DWARF4)' \
+            out/.config || true
+          cp out/.config "$RUNNER_TEMP/resolved.config"
+
+      - name: Build vmlinux.symvers
+        run: |
+          set -euo pipefail
+          # vmlinux.symvers is defined only in scripts/Makefile.modpost; the
+          # top-level target that generates it without Image or modules is
+          # vmlinux.  No packaging or release paths are used here.
+          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            LOCALVERSION= \
+            KCFLAGS="-mcpu=cortex-a55 -mtune=cortex-a76" \
+            KBUILD_BUILD_USER="hiruko-puppetmaster" \
+            KBUILD_BUILD_HOST="Satetsu-Shigure" \
+            vmlinux
+
+          test -s out/vmlinux.symvers
+          ls -lh out/vmlinux.symvers
+          head -5 out/vmlinux.symvers
+
+      - name: Summarize KMI for variant
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee "$RUNNER_TEMP/summary.txt"
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          variant = os.environ["VARIANT"]
+          root = ET.parse("android/abi_gki_aarch64.xml").getroot()
+          expected = {}
+          for node in (
+              root.findall(".//elf-function-symbols/elf-symbol")
+              + root.findall(".//elf-variable-symbols/elf-symbol")
+          ):
+              name = node.get("name")
+              crc = node.get("crc")
+              if name and crc:
+                  expected[name] = int(crc, 16)
+
+          actual = {}
+          for line in Path("out/vmlinux.symvers").read_text().splitlines():
+              fields = line.split()
+              if len(fields) >= 2:
+                  try:
+                      actual[fields[1]] = int(fields[0], 16)
+                  except ValueError:
+                      continue
+
+          missing = sorted(expected.keys() - actual.keys())
+          mismatches = sorted(
+              symbol
+              for symbol in expected.keys() & actual.keys()
+              if expected[symbol] != actual[symbol]
+          )
+
+          print(f"Variant: {variant}")
+          print(f"Expected symbols: {len(expected)}")
+          print(f"Actual symbols: {len(actual)}")
+          print(f"Missing expected symbols: {len(missing)}")
+          print(f"KMI CRC mismatch count: {len(mismatches)}")
+          print("First 50 mismatched symbols:")
+          for symbol in mismatches[:50]:
+              print(f"  {symbol}")
+
+          print("Symbol CRC table:")
+          for symbol, expected_crc in (
+              ("PDE_DATA", 0xFB24A559),
+              ("__alloc_skb", 0xBCF85BC0),
+              ("__clk_get_hw", 0x554E334D),
+              ("printk", 0xC5850110),
+          ):
+              actual_crc = actual.get(symbol)
+              actual_text = f"0x{actual_crc:08x}" if actual_crc is not None else "missing"
+              expected_text = f"0x{expected_crc:08x}"
+              match = "yes" if actual_crc == expected_crc else "no"
+              print(
+                  f"  {symbol}: actual={actual_text} "
+                  f"expected={expected_text} match={match}"
+              )
+          PY
+
+      - name: Upload variant artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kmi-${{ matrix.variant }}
+          path: |
+            out/vmlinux.symvers
+            ${{ runner.temp }}/resolved.config
+            ${{ runner.temp }}/summary.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+  compare:
+    name: Compare KMI variants
+    needs: matrix
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@v4
+
+      - name: Download variant artifacts
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: kmi-*
+          path: artifacts
+          merge-multiple: false
+
+      - name: List downloaded artifacts
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          find artifacts -maxdepth 2 -type f -printf '%p %s bytes\n' | sort
+
+      - name: Compare variants
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          variants = ["gki_no_integration", "gki", "gki_fragment"]
+          expected_crcs = {
+              "PDE_DATA": 0xFB24A559,
+              "__alloc_skb": 0xBCF85BC0,
+              "__clk_get_hw": 0x554E334D,
+              "printk": 0xC5850110,
+          }
+
+          def artifact_file(variant, name):
+              return Path("artifacts") / f"kmi-{variant}" / name
+
+          def load_config(path):
+              config = {}
+              if not path.exists():
+                  return config
+              for raw in path.read_text().splitlines():
+                  line = raw.strip()
+                  if line.startswith("CONFIG_") and "=" in line:
+                      key, value = line.split("=", 1)
+                      config[key] = value
+                  elif line.startswith("# CONFIG_") and line.endswith(" is not set"):
+                      config[line[2:-len(" is not set")].strip()] = "n"
+              return config
+
+          def load_symvers(path):
+              symvers = {}
+              if not path.exists():
+                  return symvers
+              for line in path.read_text().splitlines():
+                  fields = line.split()
+                  if len(fields) >= 2:
+                      try:
+                          symvers[fields[1]] = int(fields[0], 16)
+                      except ValueError:
+                          continue
+              return symvers
+
+          root = ET.parse("android/abi_gki_aarch64.xml").getroot()
+          expected = {}
+          for node in (
+              root.findall(".//elf-function-symbols/elf-symbol")
+              + root.findall(".//elf-variable-symbols/elf-symbol")
+          ):
+              name = node.get("name")
+              crc = node.get("crc")
+              if name and crc:
+                  expected[name] = int(crc, 16)
+
+          symvers = {
+              variant: load_symvers(artifact_file(variant, "vmlinux.symvers"))
+              for variant in variants
+          }
+          configs = {
+              variant: load_config(artifact_file(variant, "resolved.config"))
+              for variant in variants
+          }
+          mismatches = {}
+          for variant in variants:
+              actual = symvers[variant]
+              mismatches[variant] = {
+                  symbol
+                  for symbol in expected.keys() & actual.keys()
+                  if expected[symbol] != actual[symbol]
+              }
+
+          print("=== Per-variant mismatch counts ===")
+          for variant in variants:
+              actual = symvers[variant]
+              print(
+                  f"{variant}: mismatches={len(mismatches[variant])} "
+                  f"expected={len(expected)} actual={len(actual)} "
+                  f"missing_expected={len(expected.keys() - actual.keys())}"
+              )
+
+          print()
+          print("=== Overlap breakdown ===")
+          no_integration = mismatches["gki_no_integration"]
+          gki = mismatches["gki"]
+          fragment = mismatches["gki_fragment"]
+          groups = {
+              "common all three": no_integration & gki & fragment,
+              "gki_no_integration only": no_integration - gki - fragment,
+              "gki only vs no_integration": gki - no_integration,
+              "gki only vs gki_fragment": gki - fragment,
+              "gki_fragment only vs gki": fragment - gki,
+              "integration delta (gki xor gki_no_integration)": gki ^ no_integration,
+              "fragment delta (gki_fragment xor gki)": fragment ^ gki,
+          }
+          for label, symbols in groups.items():
+              print(f"{label}: {len(symbols)}")
+              for symbol in sorted(symbols)[:50]:
+                  print(f"  {symbol}")
+              if len(symbols) > 50:
+                  print(f"  ... {len(symbols) - 50} more")
+              print()
+
+          print("=== Resolved config diff grouped by fragment section ===")
+          fragment_text = Path("arch/arm64/configs/satetsu_shigure.fragment").read_text()
+          section_order = []
+          option_section = {}
+          current = "(before first fragment section)"
+          for raw in fragment_text.splitlines():
+              line = raw.strip()
+              section_match = re.match(r"^#\s+(\d+)\.\s*(.*)$", line)
+              if section_match:
+                  current = f"{section_match.group(1)}. {section_match.group(2)}"
+                  section_order.append(current)
+                  continue
+              option_match = re.match(
+                  r"^(?:#\s+)?(CONFIG_[A-Za-z0-9_]+)(?:=.*| is not set)$",
+                  line,
+              )
+              if option_match and option_match.group(1) not in option_section:
+                  option_section[option_match.group(1)] = current
+
+          baseline = configs["gki"]
+          candidate = configs["gki_fragment"]
+          diff_keys = sorted(
+              key
+              for key in baseline.keys() | candidate.keys()
+              if baseline.get(key) != candidate.get(key)
+          )
+          grouped = {}
+          for key in diff_keys:
+              grouped.setdefault(
+                  option_section.get(key, "(not directly in fragment)"), []
+              ).append(key)
+
+          print(f"gki: {len(baseline)} config entries")
+          print(f"gki_fragment: {len(candidate)} config entries")
+          print(f"different entries: {len(diff_keys)}")
+          ordered_groups = [section for section in section_order if section in grouped]
+          if "(before first fragment section)" in grouped:
+              ordered_groups.append("(before first fragment section)")
+          if "(not directly in fragment)" in grouped:
+              ordered_groups.append("(not directly in fragment)")
+
+          def value_text(value):
+              if value is None:
+                  return "(absent)"
+              return value
+
+          for section in ordered_groups:
+              keys = grouped[section]
+              print()
+              print(f"## {section} ({len(keys)} differences)")
+              for key in keys:
+                  print(f"- {key}={value_text(baseline.get(key))}")
+                  print(f"+ {key}={value_text(candidate.get(key))}")
+
+          print()
+          print("=== Actual vs expected CRCs ===")
+          for variant in variants:
+              actual = symvers[variant]
+              print(f"[{variant}]")
+              for symbol, expected_crc in expected_crcs.items():
+                  actual_crc = actual.get(symbol)
+                  actual_text = (
+                      f"0x{actual_crc:08x}" if actual_crc is not None else "missing"
+                  )
+                  match = "yes" if actual_crc == expected_crc else "no"
+                  print(
+                      f"  {symbol}: actual={actual_text} "
+                      f"expected=0x{expected_crc:08x} match={match}"
+                  )
+          PY
+
+      - name: Print per-variant summaries
+        if: always()
+        run: |
+          set -euo pipefail
+          for summary in artifacts/kmi-*/summary.txt; do
+            if [ -f "$summary" ]; then
+              echo "===== $summary ====="
+              cat "$summary"
+            fi
+          done
