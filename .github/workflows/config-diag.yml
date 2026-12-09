@@ -181,11 +181,15 @@ jobs:
             2>&1 | tee symtypes.log
           echo "=== generated symtypes ==="
           ls -l out/kernel/sched/core.symtypes out/drivers/base/core.symtypes out/drivers/hid/hid-core.symtypes
-          echo "=== selected CRCs ==="
-          grep -hE '__crc_(runqueues|wake_up_process|activate_task|__task_rq_lock|__traceiter_sched_switch|device_register|device_unregister|bus_register|__hid_register_driver|__hid_request) ' \
-            out/kernel/sched/core.symtypes out/drivers/base/core.symtypes out/drivers/hid/hid-core.symtypes | sort -u
+          echo "=== symtypes heads ==="
+          head -5 out/kernel/sched/core.symtypes || true
+          head -5 out/drivers/base/core.symtypes || true
+          head -5 out/drivers/hid/hid-core.symtypes || true
+          echo "=== generated headers ==="
+          ls -l out/include/generated out/arch/arm64/include/generated || true
 
       - name: Upload exact config
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: exact-ci-config
@@ -196,6 +200,15 @@ jobs:
             out/kernel/sched/core.symtypes
             out/drivers/base/core.symtypes
             out/drivers/hid/hid-core.symtypes
+            out/include/generated/bounds.h
+            out/include/generated/asm-offsets.h
+            out/include/generated/timeconst.h
+            out/include/generated/utsrelease.h
+            out/include/generated/compile.h
+            out/arch/arm64/include/generated/asm-offsets.h
+            out/arch/arm64/include/generated/asm
+            out/arch/arm64/include/generated/uapi
+            out/include/generated/uapi
             symtypes.log
           include-hidden-files: true
           if-no-files-found: error
