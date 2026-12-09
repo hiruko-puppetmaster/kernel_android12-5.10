@@ -38,8 +38,9 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y \
-            bc bison build-essential ccache curl flex git libssl-dev \
-            libelf-dev patch python3 python3-lxml unzip zip zstd
+            bc binutils-aarch64-linux-gnu bison build-essential ccache \
+            curl flex git libssl-dev libelf-dev patch python3 python3-lxml \
+            unzip zip zstd
           python3 -c 'import lxml; print("python lxml OK")'
 
       - name: Install AOSP clang r416183b
@@ -107,7 +108,14 @@ jobs:
           scripts/config --file out/.config -d DEBUG_INFO
           scripts/config --file out/.config -d DEBUG_INFO_DWARF4
 
-          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          # AOSP 5.10.276 only derives the clang target from CROSS_COMPILE.
+          # Without it clang targets x86_64, the MTE/LSE assembler probes in
+          # Kconfig fail, and KASAN_HW_TAGS plus HAS_LTO_CLANG silently drop.
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+
+          echo "config sha256: $(sha256sum out/.config | cut -d' ' -f1)"
+          grep -E '^CONFIG_(MODVERSIONS|LTO|CFI|ARM64_MTE|KASAN|AS_HAS_|CPU_LITTLE_ENDIAN|PELT_UTIL|RCU_LAZY)' out/.config | sort || true
 
           if grep -q '^CONFIG_DEBUG_INFO=y$' out/.config; then
             echo "ERROR: CONFIG_DEBUG_INFO must stay disabled"
@@ -117,13 +125,14 @@ jobs:
             echo "ERROR: CONFIG_MODVERSIONS is not enabled"
             exit 1
           fi
+          if ! grep -q '^CONFIG_KASAN_HW_TAGS=y$' out/.config; then
+            echo "ERROR: CONFIG_KASAN_HW_TAGS is not enabled"
+            exit 1
+          fi
           if ! grep -q '^CONFIG_LTO_CLANG=y$' out/.config; then
             echo "ERROR: CONFIG_LTO_CLANG is not enabled"
             exit 1
           fi
-
-          echo "config sha256: $(sha256sum out/.config | cut -d' ' -f1)"
-          grep -E '^CONFIG_(MODVERSIONS|LTO|CFI|PELT_UTIL|RCU_LAZY)' out/.config | sort
 
       - name: Build five objects with KBUILD_SYMTYPES
         run: |
@@ -131,11 +140,13 @@ jobs:
           cd "$SRC_ROOT"
 
           make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
             LOCALVERSION= \
             KCFLAGS="-mcpu=cortex-a55 -mtune=cortex-a76" \
             modules_prepare
 
           make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
             LOCALVERSION= \
             KCFLAGS="-mcpu=cortex-a55 -mtune=cortex-a76" \
             KBUILD_SYMTYPES=1 \
