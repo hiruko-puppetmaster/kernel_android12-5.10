@@ -1,0 +1,478 @@
+name: KMI symtypes diff
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  OURS_COMMIT: 0552eeb3fdb69f9b0868f6e46846059ee6feeac1
+  AOSP_COMMIT: d5c0b800f887a6b039cdd63a165cfc1806b872fa
+
+jobs:
+  build:
+    name: symtypes-${{ matrix.tree }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        tree:
+          - ours
+          - aosp
+
+    steps:
+      - name: Reclaim runner disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/local/.ghcup
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex git libssl-dev \
+            libelf-dev patch python3 python3-lxml unzip zip zstd
+          python3 -c 'import lxml; print("python lxml OK")'
+
+      - name: Install AOSP clang r416183b
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/clang"
+          curl -fsSL \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/clang"
+          echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/clang/bin/clang" --version
+
+      - name: Fetch pinned source snapshot
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/unpack"
+          case "${{ matrix.tree }}" in
+            ours)
+              url="https://github.com/hiruko-puppetmaster/kernel_android12-5.10/archive/${OURS_COMMIT}.tar.gz"
+              ;;
+            aosp)
+              url="https://android.googlesource.com/kernel/common/+archive/${AOSP_COMMIT}.tar.gz"
+              ;;
+            *)
+              echo "unknown tree: ${{ matrix.tree }}"
+              exit 1
+              ;;
+          esac
+          echo "fetching $url"
+          curl -fL "$url" -o "$RUNNER_TEMP/src.tar.gz"
+          ls -lh "$RUNNER_TEMP/src.tar.gz"
+          tar -xzf "$RUNNER_TEMP/src.tar.gz" -C "$RUNNER_TEMP/unpack"
+          if [ -f "$RUNNER_TEMP/unpack/Makefile" ]; then
+            src="$RUNNER_TEMP/unpack"
+          else
+            dirs=$(find "$RUNNER_TEMP/unpack" -mindepth 1 -maxdepth 1 -type d)
+            count=$(printf '%s\n' "$dirs" | sed '/^$/d' | wc -l)
+            if [ "$count" -ne 1 ]; then
+              echo "cannot identify source root; top-level entries:"
+              find "$RUNNER_TEMP/unpack" -mindepth 1 -maxdepth 1 -printf '%f\n'
+              exit 1
+            fi
+            src="$dirs"
+          fi
+          test -f "$src/Makefile"
+          echo "SRC_ROOT=$src" >> "$GITHUB_ENV"
+          rm -f "$RUNNER_TEMP/src.tar.gz"
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) ' "$src/Makefile" | head -3
+          sha256sum "$src/android/abi_gki_aarch64.xml"
+
+      - name: Configure kernel
+        run: |
+          set -euo pipefail
+          cd "$SRC_ROOT"
+          rm -rf out
+          mkdir -p out
+          if [ "${{ matrix.tree }}" = "ours" ]; then
+            cat arch/arm64/configs/gki_defconfig \
+                arch/arm64/configs/satetsu_shigure.fragment > out/.config
+          else
+            cat arch/arm64/configs/gki_defconfig > out/.config
+          fi
+
+          # Match the production CI: no DWARF in hosted builds.
+          scripts/config --file out/.config -d DEBUG_INFO
+          scripts/config --file out/.config -d DEBUG_INFO_DWARF4
+
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+          if grep -q '^CONFIG_DEBUG_INFO=y$' out/.config; then
+            echo "ERROR: CONFIG_DEBUG_INFO must stay disabled"
+            exit 1
+          fi
+          if ! grep -q '^CONFIG_MODVERSIONS=y$' out/.config; then
+            echo "ERROR: CONFIG_MODVERSIONS is not enabled"
+            exit 1
+          fi
+          if ! grep -q '^CONFIG_LTO_CLANG=y$' out/.config; then
+            echo "ERROR: CONFIG_LTO_CLANG is not enabled"
+            exit 1
+          fi
+
+          echo "config sha256: $(sha256sum out/.config | cut -d' ' -f1)"
+          grep -E '^CONFIG_(MODVERSIONS|LTO|CFI|PELT_UTIL|RCU_LAZY)' out/.config | sort
+
+      - name: Build five objects with KBUILD_SYMTYPES
+        run: |
+          set -euo pipefail
+          cd "$SRC_ROOT"
+
+          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            LOCALVERSION= \
+            KCFLAGS="-mcpu=cortex-a55 -mtune=cortex-a76" \
+            modules_prepare
+
+          make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            LOCALVERSION= \
+            KCFLAGS="-mcpu=cortex-a55 -mtune=cortex-a76" \
+            KBUILD_SYMTYPES=1 \
+            drivers/base/class.o \
+            fs/file.o \
+            mm/compaction.o \
+            net/core/skbuff.o \
+            drivers/clk/clk.o
+
+      - name: Stage raw symtypes and symversions
+        run: |
+          set -euo pipefail
+          cd "$SRC_ROOT"
+          stage="$RUNNER_TEMP/stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/symtypes" "$stage/symversions"
+
+          declare -A objs=(
+            [class]=drivers/base/class.o
+            [file]=fs/file.o
+            [compaction]=mm/compaction.o
+            [skbuff]=net/core/skbuff.o
+            [clk]=drivers/clk/clk.o
+          )
+
+          for name in class file compaction skbuff clk; do
+            obj="${objs[$name]}"
+            st="out/${obj%.o}.symtypes"
+            sv="out/${obj}.symversions"
+            if [ ! -s "$st" ]; then
+              echo "MISSING $st"
+              find out -name '*.symtypes' -print | sort | head -50
+              exit 1
+            fi
+            if [ ! -s "$sv" ]; then
+              echo "MISSING $sv"
+              find out -name '*.symversions' -print | sort | head -50
+              exit 1
+            fi
+            cp "$st" "$stage/symtypes/$name.symtypes"
+            cp "$sv" "$stage/symversions/$name.symversions"
+            wc -l "$stage/symtypes/$name.symtypes" "$stage/symversions/$name.symversions"
+          done
+
+          cp android/abi_gki_aarch64.xml "$stage/abi_gki_aarch64.xml"
+
+          {
+            echo "tree=${{ matrix.tree }}"
+            echo "requested_commit=$([ "${{ matrix.tree }}" = ours ] && echo "$OURS_COMMIT" || echo "$AOSP_COMMIT")"
+            echo "sublevel=$(awk '/^SUBLEVEL/{print $3}' Makefile)"
+            echo "config_sha256=$(sha256sum out/.config | cut -d' ' -f1)"
+            echo "xml_sha256=$(sha256sum android/abi_gki_aarch64.xml | cut -d' ' -f1)"
+            echo "clang=$("$RUNNER_TEMP/clang/bin/clang" --version | head -1)"
+            echo "symtypes_lines:"
+            wc -l "$stage"/symtypes/*.symtypes
+            echo "symversions:"
+            cat "$stage"/symversions/*.symversions
+          } > "$stage/meta.txt"
+          cat "$stage/meta.txt"
+          sha256sum "$stage"/symtypes/* "$stage"/symversions/* > "$stage/SHA256SUMS"
+
+      - name: Upload symtypes artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: symtypes-${{ matrix.tree }}
+          path: ${{ runner.temp }}/stage
+          if-no-files-found: error
+          retention-days: 7
+
+  analyze:
+    name: analyze
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    steps:
+      - name: Install analyzer dependency
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y python3 python3-lxml
+
+      - name: Download ours artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: symtypes-ours
+          path: artifacts/ours
+
+      - name: Download aosp artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: symtypes-aosp
+          path: artifacts/aosp
+
+      - name: Analyze CRC and symtypes
+        run: |
+          set -uo pipefail
+          rc=0
+          python3 - <<'PY' > report.txt 2>&1 || rc=$?
+          import difflib
+          import hashlib
+          import re
+          from collections import Counter
+          from pathlib import Path
+
+          from lxml import etree
+
+          ROOT = Path("artifacts")
+          OURS = ROOT / "ours"
+          AOSP = ROOT / "aosp"
+
+          OBJECTS = [
+              ("class", "drivers/base/class", "__class_create"),
+              ("file", "fs/file", "__close_fd"),
+              ("compaction", "mm/compaction", "__ClearPageMovable"),
+              ("skbuff", "net/core/skbuff", "__alloc_skb"),
+              ("clk", "drivers/clk/clk", "__clk_get_hw"),
+          ]
+          FAILING = ("class", "file", "compaction", "skbuff")
+
+          CRC_RE = re.compile(
+              r"^__crc_([A-Za-z0-9_]+)\s*=\s*(?:\.\s*;\s*LONG\()?0x([0-9a-fA-F]+)"
+          )
+
+          def sha256(path):
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def parse_xml(path):
+              tree = etree.parse(str(path))
+              out = {}
+              for section in ("elf-function-symbols", "elf-variable-symbols"):
+                  for node in tree.findall(f".//{section}/elf-symbol"):
+                      name, crc = node.get("name"), node.get("crc")
+                      if name and crc:
+                          out[name] = int(crc, 16)
+              return out
+
+          def parse_symvers(path):
+              out = {}
+              for line in path.read_text(errors="replace").splitlines():
+                  m = CRC_RE.match(line.strip())
+                  if m:
+                      out[m.group(1)] = int(m.group(2), 16)
+              return out
+
+          def parse_symtypes(path):
+              out = {}
+              for raw in path.read_text(errors="replace").splitlines():
+                  line = raw.strip()
+                  if not line:
+                      continue
+                  if line.startswith("override "):
+                      line = line[len("override "):]
+                  key, sep, value = line.partition(" ")
+                  if sep:
+                      out[key] = value.strip()
+              return out
+
+          def hx(value):
+              return f"0x{value:08x}" if value is not None else "MISSING"
+
+          def short(text, limit=320):
+              text = text or "<empty>"
+              if len(text) <= limit:
+                  return text
+              return text[:limit] + f" ... <{len(text) - limit} chars omitted>"
+
+          expected = parse_xml(OURS / "abi_gki_aarch64.xml")
+          ours_crc = {}
+          aosp_crc = {}
+          for name, _obj, _sym in OBJECTS:
+              ours_crc.update(parse_symvers(OURS / "symversions" / f"{name}.symversions"))
+              aosp_crc.update(parse_symvers(AOSP / "symversions" / f"{name}.symversions"))
+
+          print("=== CRC TABLE: XML expected vs per-object genksyms ===")
+          print(
+              f"{'symbol':32} {'xml':>12} {'ours':>12} {'aosp':>12} "
+              f"{'ours/xml':>9} {'aosp/xml':>9}  object"
+          )
+          for _name, obj, sym in OBJECTS:
+              x = expected.get(sym)
+              o = ours_crc.get(sym)
+              a = aosp_crc.get(sym)
+              print(
+                  f"{sym:32} {hx(x):>12} {hx(o):>12} {hx(a):>12} "
+                  f"{('MATCH' if o == x else 'FAIL'):>9} "
+                  f"{('MATCH' if a == x else 'FAIL'):>9}  {obj}"
+              )
+
+          print()
+          print("=== SOURCE SNAPSHOT / CONFIG CHECK ===")
+          for label, d in (("ours", OURS), ("aosp", AOSP)):
+              print(f"--- {label} ---")
+              print((d / "meta.txt").read_text(errors="replace").strip())
+          xml_ours = sha256(OURS / "abi_gki_aarch64.xml")
+          xml_aosp = sha256(AOSP / "abi_gki_aarch64.xml")
+          print(f"xml_sha256 ours={xml_ours}")
+          print(f"xml_sha256 aosp={xml_aosp}")
+          print(f"xml_sha256 equal={xml_ours == xml_aosp}")
+
+          a_maps = {}
+          o_maps = {}
+          diff_sets = {}
+
+          print()
+          print("=== SYMTYPES KEY DIFF (AOSP baseline -> OURS) ===")
+          for name, obj, _sym in OBJECTS:
+              a = parse_symtypes(AOSP / "symtypes" / f"{name}.symtypes")
+              o = parse_symtypes(OURS / "symtypes" / f"{name}.symtypes")
+              a_maps[name] = a
+              o_maps[name] = o
+              added = sorted(set(o) - set(a))
+              removed = sorted(set(a) - set(o))
+              changed = sorted(
+                  key for key in set(a) & set(o) if a[key].split() != o[key].split()
+              )
+              diff_sets[name] = set(added) | set(removed) | set(changed)
+              print(
+                  f"[{name}] {obj}: ours_keys={len(o)} aosp_keys={len(a)} "
+                  f"added={len(added)} removed={len(removed)} changed={len(changed)}"
+              )
+              for label, keys, source in (
+                  ("added", added, o),
+                  ("removed", removed, a),
+              ):
+                  print(f"  {label} ({len(keys)}):")
+                  for key in keys[:40]:
+                      print(f"    {key}: {short(source.get(key), 240)}")
+                  if len(keys) > 40:
+                      print(f"    ... <{len(keys) - 40} more>")
+              a_unknown = {key for key, value in a.items() if "UNKNOWN" in value.split()}
+              o_unknown = {key for key, value in o.items() if "UNKNOWN" in value.split()}
+              gained = sorted((a_unknown - o_unknown) & set(o))
+              lost = sorted((o_unknown - a_unknown) & set(a))
+              print(f"  UNKNOWN->full (aosp unknown, ours defined): {len(gained)}")
+              for key in gained[:20]:
+                  print(f"    {key}: aosp={short(a[key], 160)} | ours={short(o[key], 160)}")
+              print(f"  full->UNKNOWN (aosp defined, ours unknown): {len(lost)}")
+              for key in lost[:20]:
+                  print(f"    {key}: aosp={short(a[key], 160)} | ours={short(o[key], 160)}")
+
+          def rank(key):
+              if key.startswith("s#"):
+                  return (0, key)
+              if key.startswith("u#"):
+                  return (1, key)
+              if key.startswith("e#"):
+                  return (2, key)
+              if key.startswith("t#"):
+                  return (3, key)
+              return (4, key)
+
+          cost_cache = {}
+
+          def cost(key):
+              if key in cost_cache:
+                  return cost_cache[key]
+              av = a_maps["class"].get(key, "")
+              bv = o_maps["class"].get(key, "")
+              at, bt = av.split(), bv.split()
+              same = sum((Counter(at) & Counter(bt)).values())
+              value = max(len(at), len(bt)) - same
+              cost_cache[key] = value
+              return value
+
+          common = set.intersection(*(diff_sets[name] for name in FAILING))
+          roots = sorted(common - diff_sets["clk"], key=lambda k: (cost(k), rank(k)))
+
+          print()
+          print("=== ROOT-CAUSE CANDIDATES ===")
+          print(
+              f"changed_in_all_4_failing={len(common)} "
+              f"changed_in_clk={len(diff_sets['clk'])} roots={len(roots)}"
+          )
+          print("root keys (smallest token diff first):")
+          for key in roots[:200]:
+              print(f"  {key} (cost={cost(key)})")
+          if len(roots) > 200:
+              print(f"  ... <{len(roots) - 200} more>")
+
+          print()
+          print("=== ROOT-CAUSE TOKEN SPANS (AOSP baseline -> OURS) ===")
+
+          def chunk(tokens):
+              if len(tokens) > 80:
+                  return (
+                      " ".join(tokens[:80])
+                      + f" ... <{len(tokens) - 80} tokens omitted>"
+                  )
+              return " ".join(tokens)
+
+          for key in roots[:60]:
+              av = a_maps["class"].get(key)
+              bv = o_maps["class"].get(key)
+              if av is None:
+                  print(f"  {key}: ONLY IN OURS: {short(bv, 500)}")
+                  continue
+              if bv is None:
+                  print(f"  {key}: ONLY IN AOSP: {short(av, 500)}")
+                  continue
+              at, bt = av.split(), bv.split()
+              sm = difflib.SequenceMatcher(None, at, bt, autojunk=False)
+              ops = [op for op in sm.get_opcodes() if op[0] != "equal"]
+              print(
+                  f"  {key}: spans={len(ops)} "
+                  f"aosp_tokens={len(at)} ours_tokens={len(bt)}"
+              )
+              for idx, (tag, i1, i2, j1, j2) in enumerate(ops):
+                  if idx >= 12:
+                      print(f"    ... <{len(ops) - 12} more spans omitted>")
+                      break
+                  before = at[max(0, i1 - 6):i1]
+                  after = at[i2:i2 + 6]
+                  print(f"    {tag}:")
+                  print(
+                      f"      aosp: {' '.join(before)} "
+                      f"[{chunk(at[i1:i2])}] {' '.join(after)}"
+                  )
+                  print(
+                      f"      ours: {' '.join(before)} "
+                      f"[{chunk(bt[j1:j2])}] {' '.join(after)}"
+                  )
+          if len(roots) > 60:
+              print(f"  ... <{len(roots) - 60} root candidates not expanded>")
+          PY
+          cat report.txt
+          exit "$rc"
+
+      - name: Upload analyzer report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kmi-symtypes-report
+          path: report.txt
+          if-no-files-found: warn
+          retention-days: 7
