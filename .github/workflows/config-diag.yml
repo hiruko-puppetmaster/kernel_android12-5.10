@@ -171,6 +171,20 @@ jobs:
           echo "=== key symbols ==="
           grep -E '^CONFIG_(SMP|NR_CPUS|SCHED_DEBUG|SCHEDSTATS|SCHED_INFO|SCHED_THERMAL_PRESSURE|SCHED_HRTICK|UCLAMP_TASK|UCLAMP_TASK_GROUP|FAIR_GROUP_SCHED|RT_GROUP_SCHED|CFS_BANDWIDTH|SYSVIPC|POSIX_MQUEUE|IPC_NS|USER_NS|KSU|NTSYNC|CC_VERSION_TEXT|CLANG_VERSION)=' out/.config | head -50
 
+      - name: Generate exact kbuild symtypes samples
+        run: |
+          set -euo pipefail
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 V=1 \
+            kernel/sched/core.symtypes \
+            drivers/base/core.symtypes \
+            drivers/hid/hid-core.symtypes \
+            2>&1 | tee symtypes.log
+          echo "=== generated symtypes ==="
+          ls -l out/kernel/sched/core.symtypes out/drivers/base/core.symtypes out/drivers/hid/hid-core.symtypes
+          echo "=== selected CRCs ==="
+          grep -hE '__crc_(runqueues|wake_up_process|activate_task|__task_rq_lock|__traceiter_sched_switch|device_register|device_unregister|bus_register|__hid_register_driver|__hid_request) ' \
+            out/kernel/sched/core.symtypes out/drivers/base/core.symtypes out/drivers/hid/hid-core.symtypes | sort -u
+
       - name: Upload exact config
         uses: actions/upload-artifact@v4
         with:
@@ -179,5 +193,9 @@ jobs:
             out/.config
             out/include/generated/autoconf.h
             out/include/config/auto.conf
+            out/kernel/sched/core.symtypes
+            out/drivers/base/core.symtypes
+            out/drivers/hid/hid-core.symtypes
+            symtypes.log
           include-hidden-files: true
           if-no-files-found: error
