@@ -1,0 +1,183 @@
+name: Config Diagnostics
+
+on:
+  push:
+    branches:
+      - config-diag
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  config:
+    name: Resolve exact CI config
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential flex git libelf-dev libssl-dev python3
+
+      - name: Install AOSP clang r416183b
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/clang"
+          ok=0
+          for attempt in 1 2 3 4 5; do
+            if curl -fsSL --retry 3 --retry-delay 5 \
+              "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz" \
+              -o "$RUNNER_TEMP/clang.tar.gz"; then
+              ok=1
+              break
+            fi
+            echo "download attempt $attempt failed; retrying"
+            sleep 10
+          done
+          test "$ok" -eq 1
+          tar -xzf "$RUNNER_TEMP/clang.tar.gz" -C "$RUNNER_TEMP/clang"
+          echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/clang/bin/clang" --version
+
+      - name: Integrate KernelSU-Next next-susfs
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/KernelSU-Next"
+          git clone --depth=1 --branch next-susfs \
+            https://github.com/pershoot/KernelSU-Next.git \
+            "$RUNNER_TEMP/KernelSU-Next"
+          git -C "$RUNNER_TEMP/KernelSU-Next" fetch --depth=1 origin \
+            bfc9d1805b653b44151bebfea79592a8da4c3017
+          git -C "$RUNNER_TEMP/KernelSU-Next" checkout --detach FETCH_HEAD
+
+          ln -sfn "$RUNNER_TEMP/KernelSU-Next/kernel" drivers/kernelsu
+          grep -q 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile || \
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || \
+            sed -i '/^endmenu$/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+      - name: Integrate SuSFS for gki-android12-5.10
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/susfs4ksu"
+          git clone --no-checkout \
+            https://gitlab.com/simonpunk/susfs4ksu.git \
+            "$RUNNER_TEMP/susfs4ksu"
+          git -C "$RUNNER_TEMP/susfs4ksu" checkout --detach \
+            2c0f974474e0c8fbcc85cd9a496d3152f42676ba
+
+          cp "$RUNNER_TEMP/susfs4ksu/kernel_patches/fs/"* fs/
+          cp "$RUNNER_TEMP/susfs4ksu/kernel_patches/include/linux/"* include/linux/
+
+          patch -p1 --fuzz=3 --forward \
+            < "$RUNNER_TEMP/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch"
+
+      - name: Integrate NTSYNC
+        run: |
+          set -euo pipefail
+          curl -fsSL \
+            "https://raw.githubusercontent.com/WildKernels/kernel_patches/4540f58d80cf187ea56300f6f4a6b3def4ca4412/common/ntsync/ntsync_base.patch" \
+            -o "$RUNNER_TEMP/ntsync_base.patch"
+          patch -p1 --forward < "$RUNNER_TEMP/ntsync_base.patch"
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          ntsync = Path("drivers/misc/ntsync.c")
+          text = ntsync.read_text()
+          if ".mode" not in text:
+              marker = "\t.name\t\t= NTSYNC_NAME,\n\t.fops\t\t= &ntsync_fops,\n"
+              replacement = (
+                  "\t.name\t\t= NTSYNC_NAME,\n"
+                  "\t.fops\t\t= &ntsync_fops,\n"
+                  "\t.mode\t\t= 0666,\n"
+              )
+              if marker not in text:
+                  raise SystemExit("ntsync miscdevice block not found")
+              text = text.replace(marker, replacement, 1)
+
+          shim = (
+              "/*\n"
+              " * 5.10 compatibility: ntsync uses the newer generic lockdep\n"
+              " * assertion API, which this kernel does not provide.\n"
+              " */\n"
+              "#ifndef lockdep_assert\n"
+              "# ifdef CONFIG_LOCKDEP\n"
+              "#  define lockdep_assert(cond) WARN_ON_ONCE(debug_locks && !(cond))\n"
+              "# else\n"
+              "#  define lockdep_assert(cond) do { (void)(cond); } while (0)\n"
+              "# endif\n"
+              "#endif\n"
+              "#ifndef lockdep_is_held\n"
+              "# define lockdep_is_held(lock) (1)\n"
+              "#endif\n"
+              "#ifndef LOCK_STATE_NOT_HELD\n"
+              "# define LOCK_STATE_NOT_HELD 0\n"
+              "#endif\n"
+              "\n"
+          )
+          if "5.10 compatibility: ntsync uses" not in text:
+              marker = '#define NTSYNC_NAME\t"ntsync"\n'
+              if marker not in text:
+                  raise SystemExit("ntsync NTSYNC_NAME marker not found")
+              text = text.replace(marker, shim + marker, 1)
+
+          ntsync.write_text(text)
+
+          kconfig = Path("drivers/misc/Kconfig")
+          text = kconfig.read_text()
+          if "config NTSYNC" not in text:
+              block = (
+                  "config NTSYNC\n"
+                  "\ttristate \"NT synchronization primitives\"\n"
+                  "\thelp\n"
+                  "\t  This driver provides a Linux API for NT synchronization\n"
+                  "\t  primitives (semaphores, mutexes and events) used by\n"
+                  "\t  Wine/Proton and similar compatibility layers.\n"
+                  "\n"
+              )
+              index = text.rfind("endmenu")
+              if index < 0:
+                  raise SystemExit("drivers/misc/Kconfig endmenu not found")
+              kconfig.write_text(text[:index] + block + text[index:])
+
+          makefile = Path("drivers/misc/Makefile")
+          text = makefile.read_text()
+          if "ntsync.o" not in text:
+              makefile.write_text(text + "\nobj-$(CONFIG_NTSYNC) += ntsync.o\n")
+          PY
+
+      - name: Configure kernel
+        run: |
+          set -euo pipefail
+          rm -rf out
+          mkdir -p out
+          cat arch/arm64/configs/gki_defconfig \
+              arch/arm64/configs/satetsu_shigure.fragment > out/.config
+
+          scripts/config --file out/.config -d DEBUG_INFO
+          scripts/config --file out/.config -d DEBUG_INFO_DWARF4
+
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+          echo "=== checksums ==="
+          md5sum out/.config out/include/generated/autoconf.h out/include/config/auto.conf
+          echo "=== key symbols ==="
+          grep -E '^CONFIG_(SMP|NR_CPUS|SCHED_DEBUG|SCHEDSTATS|SCHED_INFO|SCHED_THERMAL_PRESSURE|SCHED_HRTICK|UCLAMP_TASK|UCLAMP_TASK_GROUP|FAIR_GROUP_SCHED|RT_GROUP_SCHED|CFS_BANDWIDTH|SYSVIPC|POSIX_MQUEUE|IPC_NS|USER_NS|KSU|NTSYNC|CC_VERSION_TEXT|CLANG_VERSION)=' out/.config | head -50
+
+      - name: Upload exact config
+        uses: actions/upload-artifact@v4
+        with:
+          name: exact-ci-config
+          path: |
+            out/.config
+            out/include/generated/autoconf.h
+            out/include/config/auto.conf
+          include-hidden-files: true
+          if-no-files-found: error
